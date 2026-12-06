@@ -43,7 +43,7 @@ create the admin account. Then it walks through:
    chooses the model and reasoning effort for summaries, chat and document
    creation, and can limit which models particular people may use.
 4. **Search embeddings**: an OpenAI key for `text-embedding-3-small`. If step 3 was OpenAI, you can reuse that key.
-5. **Transcription**: Mistral (Voxtral handles full-length sermon audio in any common format) or Meta's Muse (Muse only accepts WAV, so the Worker converts the feed's MP3s to WAV and sends them a few minutes at a time; feeds in other formats need Mistral), and its key. Or your own transcription server: any https address with an OpenAI-compatible `/audio/transcriptions` API (whisper.cpp, faster-whisper, LocalAI, vLLM), its model name and an optional key. It gets MP3s a few minutes at a time, like Muse, so it works behind a Cloudflare Tunnel
+5. **Transcription**: Mistral (Voxtral handles full-length sermon audio in any common format) or Meta's Muse (Muse only accepts WAV, so the Worker converts the feed's MP3s to WAV and sends them a few minutes at a time; feeds in other formats need Mistral), and its key. Or your own transcription server: any https address with an OpenAI-compatible `/audio/transcriptions` API (whisper.cpp, faster-whisper, LocalAI, vLLM), its model name and an optional key. Or your own Hugging Face Space: a Gradio Space with a `/transcribe` API (Whisper with sentence and word timings, plus speaker labels), its name, the sermons' language and a Hugging Face access token; each sermon goes to it whole and it runs on your account's ZeroGPU quota. Your own server gets MP3s a few minutes at a time, like Muse, so it works behind a Cloudflare Tunnel
 6. **Email** (optional): a Resend key and sender address, so people can sign in with an emailed link
 7. **Import**: how many past episodes to process now (none, 10, 50 or all),
    each with an estimate of audio minutes and cost, and a daily or weekly
@@ -69,7 +69,7 @@ assistant at this repo. [AGENTS.md](AGENTS.md) tells it how to help.
 - Episode processing: the Worker copies each episode's audio into R2 (so a
   church website's bot check can't block the transcription service), Mistral
   transcribes it from a short-lived signed link to that copy (or Muse, a part
-  at a time, or your own server, which gets MP3s the same way and other formats whole), the answers AI writes a summary with topics and scripture references,
+  at a time, or your own server, which gets MP3s the same way and other formats whole, or your Hugging Face Space, which gets the whole file), the answers AI writes a summary with topics and scripture references,
   and the transcript is split into timestamped passages and indexed for search
 - Upload a sermon that isn't in the podcast feed: in Admin → Upload a sermon,
   an admin chooses an MP3 (up to 100 MB) and enters its title, the date it was

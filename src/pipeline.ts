@@ -6,6 +6,7 @@ import { decodeMp3 } from "./mp3.ts";
 import { MUSE_LIMITS, MUSE_PART_SETTING, MUSE_SAMPLE_RATE, MUSE_TOO_LONG, type PartLimits, partSegments, quietestSplit, SERVER_LIMITS, SERVER_PART_SETTING, SERVER_TOO_LONG, turnsToSegments, WAV_HEADER_BYTES, writeWavHeader } from "./muse.ts";
 import type { AppEnv } from "./env.ts";
 import { getKey } from "./keys.ts";
+import { isSpaceLanguage, SpaceError, spaceTranscribe, type TranscriptionSpace } from "./huggingface.ts";
 import { EMBEDDING_MODEL, MISTRAL_TRANSCRIPTION_MODEL, MUSE_TRANSCRIPTION_MODEL, MuseTranscribeError, museTranscribe, ProviderError, segmentsFrom, ServerTranscribeError, serverTranscribe, type TranscriptionServer, withUserAgent } from "./providers.ts";
 import { formatTime } from "./research.ts";
 import { chatWithFallback, type LlmTarget, resolveTargets } from "./llm.ts";
@@ -52,6 +53,11 @@ const TRANSCRIBE: StepConfig = { retries: { limit: 3, delay: "1 minute", backoff
  * rate limits. 15 minutes leaves room for a non-MP3 that goes to the server whole, which waits up to 14.
  */
 const PART: StepConfig = { retries: { limit: 5, delay: "1 minute", backoff: "exponential" }, timeout: "15 minutes" };
+/**
+ * A whole recording on the admin's Hugging Face Space: up to 10 minutes to wake it, then the upload,
+ * the queue and two GPU calls of up to 10 minutes each, waited on for up to 40 minutes.
+ */
+const SPACE: StepConfig = { retries: { limit: 3, delay: "2 minutes", backoff: "exponential" }, timeout: "60 minutes" };
 /** About 4 hours of audio in the shortest parts, so a runaway loop stops well inside a workflow's step limit. */
 const MAX_PART_SECONDS = 4 * 60 * 60;
 /** Several calls in one step; each batch is saved as it's done, so a retry or a timeout loses at most one. */
@@ -92,6 +98,8 @@ export async function runEpisode(env: AppEnv, step: PipelineStep, episodeId: str
       for (let part = 1; !(await step.do(`transcribe with ${name}, part ${part}`, PART, tracked(db, episodeId, "transcribe", `Transcribing with ${name}`, () => transcribePart(env, episodeId, service, limits)))); part++) {
         if (part >= Math.ceil(MAX_PART_SECONDS / limits.minPartSeconds)) throw new ProviderError(`This recording is too long to transcribe with ${name}.`);
       }
+    } else if (service === "huggingface") {
+      await step.do("transcribe with Hugging Face", SPACE, tracked(db, episodeId, "transcribe", "Transcribing with your Hugging Face Space", () => transcribeWithSpace(env, episodeId)));
     } else await step.do("transcribe", TRANSCRIBE, tracked(db, episodeId, "transcribe", "Transcribing with Mistral (often 2 to 10 minutes)", async () => {
       if (!(await redoing(db, episodeId, "transcribe")) && await hasTranscript(db, episodeId)) return;
       const [episode, origin] = await Promise.all([
@@ -369,6 +377,47 @@ async function transcribeWhole(env: AppEnv, episodeId: string, audioKey: string)
     redone(db, episodeId, "transcribe"),
   ]);
   return true;
+}
+
+/**
+ * Sends the episode's R2 copy of its audio to the admin's Hugging Face Space in
+ * one go (the Space takes up to 3 hours in any common format) and saves its
+ * sentences as the draft, named after the Space's speech model.
+ */
+async function transcribeWithSpace(env: AppEnv, episodeId: string): Promise<void> {
+  const db = env.DB;
+  if (!(await redoing(db, episodeId, "transcribe")) && await hasTranscript(db, episodeId)) return;
+  const settings = await getSetting<TranscriptionSettings>(db, "transcription");
+  if (settings?.provider !== "huggingface" || !settings.baseUrl) throw new NonRetryableError("The transcription service changed while this episode was waiting. Retry it to use the current one.");
+  const token = await getKey(db, env.APP_SECRET ?? "", "transcription:huggingface");
+  if (!token) throw new NonRetryableError("The Hugging Face access token is missing or unreadable. Re-enter it in Admin → Transcription.");
+  const space: TranscriptionSpace = { id: settings.model, host: settings.baseUrl, token, language: isSpaceLanguage(settings.language) ? settings.language : "English" };
+  const episode = await db.prepare("SELECT audio_key FROM episodes WHERE id = ?").bind(episodeId).first<{ audio_key: string | null }>();
+  if (!episode?.audio_key) throw new NonRetryableError("The audio hasn't been copied yet. Retry to download it.");
+  const object = await env.AUDIO.get(episode.audio_key);
+  if (!object) throw new ProviderError("The stored copy of the audio is missing. Retry to download it again.");
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  const size = formatBytes(object.size);
+  let transcript;
+  try {
+    transcript = await spaceTranscribe(space, { body: object.body, bytes: object.size, filename: episode.audio_key.split("/").pop()!, contentType: headers.get("Content-Type") ?? "audio/mpeg" }, {
+      onWaking: () => setDetail(db, episodeId, "Waking your Hugging Face Space (can take a few minutes)"),
+      onStarted: () => setDetail(db, episodeId, `Transcribing ${size} of audio with your Hugging Face Space (about a minute for every 10 of audio, longer if others are queued)`),
+    });
+  } catch (error) {
+    // The R2 body is only read once, so a failure before the upload leaves it unread.
+    await object.body.cancel().catch(() => undefined);
+    if (error instanceof SpaceError && error.permanent) throw new NonRetryableError(error.message);
+    throw error;
+  }
+  if (transcript.segments.length === 0) throw new NonRetryableError("Your Hugging Face Space returned an empty transcript. Check that the audio plays.");
+  await db.batch([
+    db.prepare("INSERT OR REPLACE INTO transcripts_draft (episode_id, text, segments_json, model, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(episodeId, joined(transcript.segments), JSON.stringify(transcript.segments), transcript.model, new Date().toISOString()),
+    db.prepare("DELETE FROM transcription_progress WHERE episode_id = ?").bind(episodeId),
+    redone(db, episodeId, "transcribe"),
+  ]);
 }
 
 /** True once Mistral's draft or the cleaned transcript is saved, so the audio needn't be fetched or transcribed again. */

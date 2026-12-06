@@ -9,16 +9,22 @@ export const MISTRAL_TRANSCRIPTION_MODEL = "voxtral-mini-latest";
 export const MUSE_TRANSCRIPTION_MODEL = "muse-voice-transcribe-1.0";
 export const MUSE_TRANSCRIBE_URL = "https://api.meta.ai/v1/asr/transcribe";
 
-/** `server` is the admin's own transcription server: any OpenAI-compatible `/audio/transcriptions` endpoint. */
-export const TRANSCRIPTION_PROVIDERS = ["mistral", "muse", "server"] as const;
+/**
+ * `server` is the admin's own transcription server: any OpenAI-compatible `/audio/transcriptions` endpoint.
+ * `huggingface` is the admin's Gradio Space on Hugging Face (see huggingface.ts).
+ */
+export const TRANSCRIPTION_PROVIDERS = ["mistral", "muse", "server", "huggingface"] as const;
 export type TranscriptionProvider = (typeof TRANSCRIPTION_PROVIDERS)[number];
 
 export function isTranscriptionProvider(value: unknown): value is TranscriptionProvider {
   return TRANSCRIPTION_PROVIDERS.includes(value as TranscriptionProvider);
 }
 
-/** The fixed model of each hosted service. A transcription server's model is whatever the admin names. */
-export const TRANSCRIPTION_MODELS: Record<Exclude<TranscriptionProvider, "server">, string> = { mistral: MISTRAL_TRANSCRIPTION_MODEL, muse: MUSE_TRANSCRIPTION_MODEL };
+/** A hosted service with a fixed model, reached with the shared `transcription` key. */
+export type HostedTranscriptionProvider = Exclude<TranscriptionProvider, "server" | "huggingface">;
+
+/** The fixed model of each hosted service. A transcription server's model is whatever the admin names, and a Space's is its own. */
+export const TRANSCRIPTION_MODELS: Record<HostedTranscriptionProvider, string> = { mistral: MISTRAL_TRANSCRIPTION_MODEL, muse: MUSE_TRANSCRIPTION_MODEL };
 
 /**
  * Sent on every outbound request. Workers' fetch sends no User-Agent by default,
@@ -109,7 +115,7 @@ export async function checkEmbeddings(apiKey: string, fetcher: typeof fetch = fe
  * a sample would cost money on every check. Muse has no free call, so it
  * transcribes one second of silence, a fraction of a cent.
  */
-export async function checkTranscription(provider: Exclude<TranscriptionProvider, "server">, apiKey: string, fetcher: typeof fetch = fetch): Promise<void> {
+export async function checkTranscription(provider: HostedTranscriptionProvider, apiKey: string, fetcher: typeof fetch = fetch): Promise<void> {
   if (provider === "muse") {
     const reply = await museTranscribe(wavFile(new Int16Array(MUSE_SAMPLE_RATE)), apiKey, fetcher, 30_000);
     if (typeof reply !== "object" || reply === null || Array.isArray(reply)) throw new ProviderError("Muse replied, but not with a transcription.");
@@ -252,7 +258,7 @@ export function segmentsFrom(reply: unknown): Segment[] {
 }
 
 /** One stream from byte arrays and streams, read in order. */
-function concatenated(parts: readonly (Uint8Array | ReadableStream<Uint8Array>)[]): ReadableStream<Uint8Array> {
+export function concatenated(parts: readonly (Uint8Array | ReadableStream<Uint8Array>)[]): ReadableStream<Uint8Array> {
   let index = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   return new ReadableStream<Uint8Array>({
@@ -285,7 +291,7 @@ function concatenated(parts: readonly (Uint8Array | ReadableStream<Uint8Array>)[
  * On Workers, a FixedLengthStream sends the body with a Content-Length instead
  * of chunked, which some servers and proxies refuse. Elsewhere (tests), the stream as is.
  */
-function withLength(stream: ReadableStream<Uint8Array>, length: number): ReadableStream<Uint8Array> {
+export function withLength(stream: ReadableStream<Uint8Array>, length: number): ReadableStream<Uint8Array> {
   const Fixed = (globalThis as { FixedLengthStream?: new (length: number) => TransformStream<Uint8Array, Uint8Array> }).FixedLengthStream;
   if (!Fixed) return stream;
   const fixed = new Fixed(length);
