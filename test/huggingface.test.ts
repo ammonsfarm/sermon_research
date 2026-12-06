@@ -215,7 +215,8 @@ test("an episode waits out a used-up ZeroGPU quota, checking in every hour, then
     globalThis.fetch = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe/`]: () => (++tries === 1 ? stream(`event: error\ndata: ${JSON.stringify({ error: QUOTA_ERROR })}\n\n`) : undefined) });
     const { results: [episode] } = await app.env.DB.prepare("SELECT id FROM episodes").all<{ id: string }>();
     let skew = 0;
-    Date.now = () => now() + skew;
+    const start = now();
+    Date.now = () => start + skew;
     const sleeps: number[] = [];
     const details: string[] = [];
     const steps: string[] = [];
@@ -258,7 +259,8 @@ test("an episode gives up after waiting out the quota three times", async () => 
     const { results: [episode] } = await app.env.DB.prepare("SELECT id FROM episodes").all<{ id: string }>();
     const now = Date.now;
     let skew = 0;
-    Date.now = () => now() + skew;
+    const start = now();
+    Date.now = () => start + skew;
     try {
       await runEpisode(app.env, { ...inlineStep, sleep: async (_name, ms) => { skew += ms; } }, episode!.id);
     } finally {
