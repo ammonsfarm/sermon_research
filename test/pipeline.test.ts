@@ -20,7 +20,7 @@ function target(overrides: Partial<LlmTarget> = {}): LlmTarget {
 }
 
 /** Runs workflow steps inline, like a Workflow run with no retries. */
-const inlineStep: PipelineStep = { do: (_name, _config, callback) => callback() };
+const inlineStep: PipelineStep = { do: (_name, _config, callback) => callback(), sleep: async () => undefined };
 
 async function episodes(app: TestApp) {
   const { results } = await app.env.DB.prepare("SELECT id, guid, status, stage, attempts, error FROM episodes ORDER BY published_at DESC")
@@ -903,7 +903,7 @@ test("Muse explains audio it can't read instead of sending it, without retrying"
   const providers = fakeProviders();
   // Records what each step throws, as Workflows would see it.
   const thrown: unknown[] = [];
-  const recording: PipelineStep = { do: async (_name, _config, callback) => callback().catch((error: unknown) => { thrown.push(error); throw error; }) };
+  const recording: PipelineStep = { ...inlineStep, do: async (_name, _config, callback) => callback().catch((error: unknown) => { thrown.push(error); throw error; }) };
   try {
     const cookie = await completeSetup(app, { count: 1 });
     await app.request("/admin/transcription", { form: PROVIDERS.muse, cookie });

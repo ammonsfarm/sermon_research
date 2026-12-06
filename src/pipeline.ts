@@ -39,6 +39,7 @@ export interface SermonSummary {
 /** The subset of Cloudflare's WorkflowStep the pipeline uses, so tests can run it directly. */
 export interface PipelineStep {
   do<T>(name: string, config: StepConfig, callback: () => Promise<T>): Promise<T>;
+  sleep(name: string, ms: number): Promise<void>;
 }
 
 export interface StepConfig {
@@ -58,6 +59,14 @@ const PART: StepConfig = { retries: { limit: 5, delay: "1 minute", backoff: "exp
  * the queue and two GPU calls of up to 10 minutes each, waited on for up to 40 minutes.
  */
 const SPACE: StepConfig = { retries: { limit: 3, delay: "2 minutes", backoff: "exponential" }, timeout: "60 minutes" };
+/**
+ * Times an episode waits out a used-up ZeroGPU quota before giving up. It wakes
+ * every hour to show it's still waiting, since a run quiet for 6 hours counts as stopped.
+ */
+const MAX_QUOTA_WAITS = 3;
+const QUOTA_CHECK_IN_MS = 60 * 60_000;
+/** A little past the time ZeroGPU gives, so the quota is surely back. */
+const QUOTA_MARGIN_MS = 2 * 60_000;
 /** About 4 hours of audio in the shortest parts, so a runaway loop stops well inside a workflow's step limit. */
 const MAX_PART_SECONDS = 4 * 60 * 60;
 /** Several calls in one step; each batch is saved as it's done, so a retry or a timeout loses at most one. */
@@ -99,7 +108,13 @@ export async function runEpisode(env: AppEnv, step: PipelineStep, episodeId: str
         if (part >= Math.ceil(MAX_PART_SECONDS / limits.minPartSeconds)) throw new ProviderError(`This recording is too long to transcribe with ${name}.`);
       }
     } else if (service === "huggingface") {
-      await step.do("transcribe with Hugging Face", SPACE, tracked(db, episodeId, "transcribe", "Transcribing with your Hugging Face Space", () => transcribeWithSpace(env, episodeId)));
+      for (let attempt = 1; ; attempt++) {
+        const waitMs = await step.do(attempt === 1 ? "transcribe with Hugging Face" : `transcribe with Hugging Face, try ${attempt}`, SPACE,
+          tracked(db, episodeId, "transcribe", "Transcribing with your Hugging Face Space", () => transcribeWithSpace(env, episodeId)));
+        if (waitMs === null || waitMs === undefined) break;
+        if (attempt > MAX_QUOTA_WAITS) throw new ProviderError(`Your Hugging Face account's ZeroGPU quota was still used up after ${MAX_QUOTA_WAITS} waits. Retry this episode later, or upgrade to Hugging Face PRO for a larger quota.`);
+        await waitForQuota(db, step, episodeId, attempt, waitMs + QUOTA_MARGIN_MS);
+      }
     } else await step.do("transcribe", TRANSCRIBE, tracked(db, episodeId, "transcribe", "Transcribing with Mistral (often 2 to 10 minutes)", async () => {
       if (!(await redoing(db, episodeId, "transcribe")) && await hasTranscript(db, episodeId)) return;
       const [episode, origin] = await Promise.all([
@@ -380,13 +395,42 @@ async function transcribeWhole(env: AppEnv, episodeId: string, audioKey: string)
 }
 
 /**
+ * Sleeps until the ZeroGPU quota is back, an hour at a time, saying on the
+ * dashboard when it'll try again. Each check-in is a step of its own, so the
+ * run keeps reporting progress and isn't taken for stopped.
+ */
+async function waitForQuota(db: D1Database, step: PipelineStep, episodeId: string, attempt: number, waitMs: number): Promise<void> {
+  const until = await step.do(`plan ZeroGPU wait ${attempt}`, FINISH, async () => Date.now() + waitMs);
+  for (let hour = 1; ; hour++) {
+    const left = await step.do(`ZeroGPU wait ${attempt}, check-in ${hour}`, FINISH, async () => {
+      const remaining = Math.max(0, until - Date.now());
+      if (remaining > 0) {
+        await db.prepare("UPDATE episodes SET detail = ?, updated_at = ? WHERE id = ?")
+          .bind(`Waiting for your Hugging Face ZeroGPU quota; trying again in ${waitLabel(remaining)}`, new Date().toISOString(), episodeId).run();
+      }
+      return remaining;
+    });
+    if (left <= 0) return;
+    await step.sleep(`ZeroGPU wait ${attempt}, hour ${hour}`, Math.min(left, QUOTA_CHECK_IN_MS));
+  }
+}
+
+/** "about 19 hours", "about 25 minutes". */
+function waitLabel(ms: number): string {
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 90) return `about ${minutes} minute${minutes === 1 ? "" : "s"}`;
+  return `about ${Math.round(minutes / 60)} hours`;
+}
+
+/**
  * Sends the episode's R2 copy of its audio to the admin's Hugging Face Space in
  * one go (the Space takes up to 3 hours in any common format) and saves its
- * sentences as the draft, named after the Space's speech model.
+ * sentences as the draft, named after the Space's speech model. Returns how
+ * long to wait when the account's ZeroGPU quota is used up, else null.
  */
-async function transcribeWithSpace(env: AppEnv, episodeId: string): Promise<void> {
+async function transcribeWithSpace(env: AppEnv, episodeId: string): Promise<number | null> {
   const db = env.DB;
-  if (!(await redoing(db, episodeId, "transcribe")) && await hasTranscript(db, episodeId)) return;
+  if (!(await redoing(db, episodeId, "transcribe")) && await hasTranscript(db, episodeId)) return null;
   const settings = await getSetting<TranscriptionSettings>(db, "transcription");
   if (settings?.provider !== "huggingface" || !settings.baseUrl) throw new NonRetryableError("The transcription service changed while this episode was waiting. Retry it to use the current one.");
   const token = await getKey(db, env.APP_SECRET ?? "", "transcription:huggingface");
@@ -409,6 +453,11 @@ async function transcribeWithSpace(env: AppEnv, episodeId: string): Promise<void
     // The R2 body is only read once, so a failure before the upload leaves it unread.
     await object.body.cancel().catch(() => undefined);
     if (error instanceof SpaceError && error.permanent) throw new NonRetryableError(error.message);
+    // Retrying within minutes can't help a used-up quota; the caller waits out the time ZeroGPU gave.
+    if (error instanceof SpaceError && error.retryAfterMs !== null) {
+      await db.prepare("UPDATE episodes SET last_error = ?, updated_at = ? WHERE id = ?").bind(error.message, new Date().toISOString(), episodeId).run();
+      return error.retryAfterMs;
+    }
     throw error;
   }
   if (transcript.segments.length === 0) throw new NonRetryableError("Your Hugging Face Space returned an empty transcript. Check that the audio plays.");
@@ -418,6 +467,7 @@ async function transcribeWithSpace(env: AppEnv, episodeId: string): Promise<void
     db.prepare("DELETE FROM transcription_progress WHERE episode_id = ?").bind(episodeId),
     redone(db, episodeId, "transcribe"),
   ]);
+  return null;
 }
 
 /** True once Mistral's draft or the cleaned transcript is saved, so the audio needn't be fetched or transcribed again. */

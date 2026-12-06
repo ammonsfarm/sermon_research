@@ -33,14 +33,32 @@ const BROKEN_STAGES = new Set(["BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "
 /** Gradio error messages about the recording itself, which no retry can fix. */
 const PERMANENT = /upload an audio|couldn't read that file|empty or too short|under 3 hours|no speech was found/iu;
 
-/** A Space's failure, explained. `permanent` means retrying the same audio can't help. */
+/**
+ * A Space's failure, explained. `permanent` means retrying the same audio can't help.
+ * `retryAfterMs` is set when the account's ZeroGPU quota is used up: how long until it can run again.
+ */
 export class SpaceError extends ProviderError {
   readonly permanent: boolean;
+  readonly retryAfterMs: number | null;
 
-  constructor(message: string, permanent = false) {
+  constructor(message: string, permanent = false, retryAfterMs: number | null = null) {
     super(message);
     this.permanent = permanent;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+/**
+ * How long ZeroGPU says to wait, from its quota error ("You have exceeded your
+ * free ZeroGPU quota (216s requested vs. 190s left). Try again in 19:31:11."),
+ * in milliseconds. Null when the message isn't about the quota or gives no time.
+ */
+export function quotaWait(message: string): number | null {
+  if (!/quota/iu.test(message)) return null;
+  const match = /try again in (?:(\d+):)?(\d{1,2}):(\d{2})/iu.exec(message);
+  if (!match) return null;
+  const [hours, minutes, seconds] = [Number(match[1] ?? 0), Number(match[2]), Number(match[3])];
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000;
 }
 
 /**
@@ -181,8 +199,9 @@ async function start(space: TranscriptionSpace, path: string, filename: string, 
     response = await fetcher(`${space.host}/gradio_api/call/transcribe`, {
       method: "POST",
       headers: withUserAgent({ Authorization: `Bearer ${space.token}`, "Content-Type": "application/json" }),
-      // file, microphone, language, number of speakers (0 = find out), speaker names
-      body: JSON.stringify({ data: [file, null, space.language, 0, ""] }),
+      // file, microphone, language, number of speakers, speaker names. The site keeps no speaker
+      // labels, and 1 speaker tells the Space to skip finding them, which saves a second GPU call.
+      body: JSON.stringify({ data: [file, null, space.language, 1, ""] }),
       signal: AbortSignal.timeout(60_000),
     });
   } catch {
@@ -247,8 +266,11 @@ async function result(space: TranscriptionSpace, eventId: string, fetcher: typeo
       if (event === "error") {
         const message = gradioError(data);
         const permanent = PERMANENT.test(message);
-        throw new SpaceError(message ? `The Hugging Face Space couldn't transcribe this: "${message}"${/quota/iu.test(message) ? " Your account's daily ZeroGPU quota may be used up; retry once it resets." : ""}`
-          : "The Hugging Face Space hit an error without saying what. Open it on huggingface.co to see its logs.", permanent);
+        const wait = quotaWait(message);
+        const advice = wait !== null ? " Your account's ZeroGPU quota is used up for now, so this episode waits until it's back and tries again."
+          : /quota/iu.test(message) ? " Your account's daily ZeroGPU quota may be used up; retry once it resets." : "";
+        throw new SpaceError(message ? `The Hugging Face Space couldn't transcribe this: "${message}"${advice}`
+          : "The Hugging Face Space hit an error without saying what. Open it on huggingface.co to see its logs.", permanent, wait);
       }
     }
   } catch (error) {
