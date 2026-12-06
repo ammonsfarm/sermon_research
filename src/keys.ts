@@ -1,10 +1,11 @@
 import { seal, unseal } from "./crypto.ts";
 
 /**
- * Where each provider's API key is stored. A transcription server's key has its
- * own slot, so Mistral's or Muse's key is never sent to the admin's server.
+ * Where each provider's API key is stored. A transcription server's key and a
+ * Hugging Face token each have their own slot, so Mistral's or Muse's key is
+ * never sent to the admin's server or to Hugging Face.
  */
-export type KeySlot = "llm" | "embeddings" | "transcription" | "transcription:server" | "email" | `llm:${string}`;
+export type KeySlot = "llm" | "embeddings" | "transcription" | "transcription:server" | "transcription:huggingface" | "email" | `llm:${string}`;
 
 export interface StoredKeyInfo {
   readonly last4: string;

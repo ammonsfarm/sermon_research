@@ -26,6 +26,7 @@ before anything in the "Ask first" list below.
 | `src/upload.ts` | Admin → Upload a sermon (`/admin/episodes/upload`): the form, reading the multipart upload as it arrives (`readMultipart`), writing the MP3 into R2 a part at a time (`AudioUpload`), and the `episodes` row it queues |
 | `src/episodes.ts` | Episode rows from the feed, the queue, re-processing requests (`requestRedo`), the dashboard's filter, and starting workflow runs (up to the admin's "episodes at once" setting) |
 | `src/pipeline.ts` | The per-episode steps: transcribe (Mistral in one step, or Muse a part at a time) into `transcripts_draft`, clean up into `transcripts`, summarize and identify the speaker (answers AI), chunk, embed and write to Vectorize |
+| `src/huggingface.ts` | The admin's Hugging Face Space as a transcription service: checking it on the Hub, waking it, uploading the R2 copy, starting Gradio's `/transcribe`, reading its event stream, and turning its `.json` sentences into segments |
 | `src/mp3.ts`, `src/mp3.wasm` | Decodes the stored MP3 to 16 kHz mono for Muse, inside the Worker. The `.wasm` is minimp3 (public domain, `vendor/minimp3`) with the small wrapper in `wasm/mp3.c`; it's committed, and `scripts/build-mp3-wasm.sh` rebuilds it with Zig |
 | `src/muse.ts` | Muse's side of transcription: WAV files, ending each part at a pause, and turning Muse's turns into timed segments |
 | `src/cleanup.ts` | Transcript cleanup: the prompt, batching, and keeping the draft wherever the answers AI's change looks like more than a correction |
@@ -343,7 +344,7 @@ first request after each deploy.
   summary step uses it instead of the AI's choice, on re-processing too.
   From there it's an ordinary episode: it waits its turn under "Episodes at
   once", shows in Admin → Episodes marked "Uploaded", can be retried and
-  re-processed, and works with Mistral, Muse and the admin's own server,
+  re-processed, and works with Mistral, Muse, the admin's own server and their Hugging Face Space,
   since each reads the R2 copy. The feed check matches on the feed's guid,
   so it never updates or duplicates an upload, and `recordFeed` counts only
   rows with an `audio_url` when deciding whether this is the first import.
@@ -390,8 +391,8 @@ first request after each deploy.
   at once" (1 to 5, default 2). Use 1 for free or low-limit provider plans.
 - **Transcription service:** Admin → Transcription chooses Mistral (the
   default; sites set up before the choice existed have no `provider` and
-  read as Mistral), Muse (`muse-voice-transcribe-1.0`) or the admin's own
-  server (next item). Mistral and Muse use the same
+  read as Mistral), Muse (`muse-voice-transcribe-1.0`), the admin's own
+  server or their Hugging Face Space (the two items after this one). Mistral and Muse use the same
   `transcription` key slot, so switching needs the other service's key; the
   Muse check transcribes one second of silence. Mistral fetches the audio
   itself from a signed link. Muse only takes mono 16-bit WAV of up to 10
@@ -442,6 +443,34 @@ first request after each deploy.
   one untimed segment, so the read-along can't follow along). The draft's
   `model` is the server's model name, and it's cleaned up like the others.
   The import estimate counts it as free.
+- **A Hugging Face Space for transcription:** the fourth choice in Admin →
+  Transcription (`provider: "huggingface"`) uses a private Gradio Space with
+  a `/transcribe` endpoint taking (file, microphone, language, number of
+  speakers, speaker names), such as ammonsfarm/transcript-speakers (Whisper
+  large-v3-turbo with word timings and pyannote speaker labels, on ZeroGPU).
+  The admin enters the Space (`owner/name` or its huggingface.co page), the
+  language (English by default; Auto-detect can be misled by opening music)
+  and a Hugging Face access token that can read it, kept in its own slot,
+  `transcription:huggingface`. The setting keeps the Space's id as `model`,
+  its `https://<subdomain>.hf.space` address as `baseUrl` (taken from the
+  Hub, and the token is only ever sent there and to huggingface.co) and
+  `language`. Saving reads the Space on the Hub and, if it's running, its
+  `/gradio_api/info`; it transcribes nothing, so it uses no GPU quota, and a
+  sleeping Space is accepted without waking it. Each episode is one workflow
+  step ("transcribe with Hugging Face", 60 minutes, 3 retries):
+  `spaceTranscribe` waits up to 10 minutes for a sleeping Space to wake
+  (the dashboard says so), streams the whole R2 copy to `/gradio_api/upload`,
+  starts `/gradio_api/call/transcribe` with 0 speakers and no names, waits up
+  to 40 minutes on the job's event stream, and downloads the `.json` from the
+  `complete` event's file list. Each sentence becomes a draft segment with
+  its own start and end; speaker labels and word timings are dropped. The
+  draft's `model` is the Space's `asr_model`. The Space takes up to 3 hours
+  of audio in any common format, one job at a time with 16 queued (a full
+  queue is a 503, retried). Errors about the recording itself (empty, too
+  long, no speech, unreadable) fail the episode without retrying; a used-up
+  ZeroGPU quota fails after the retries with a note to retry once the daily
+  quota resets, so for a big import lower "Episodes at once" to 1. The
+  import estimate counts it as free.
 - **Transcription says the file couldn't be fetched:** Mistral downloads the
   audio from `/audio/:id` on this site using a signed link, so the site must
   be reachable publicly. The link's origin is saved as `site_origin` whenever

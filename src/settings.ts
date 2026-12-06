@@ -33,10 +33,12 @@ export interface PodcastSettings {
 /** Missing `provider` means Mistral: sites set up before Muse was offered. */
 export interface TranscriptionSettings {
   readonly provider?: TranscriptionProvider;
-  /** The model sent to the service; for a transcription server, the one the admin named. */
+  /** The model sent to the service; for a transcription server, the one the admin named; for a Hugging Face Space, its owner/name. */
   readonly model: string;
-  /** A transcription server's address, up to `/audio/transcriptions`. Only with provider `server`. */
+  /** A transcription server's address, up to `/audio/transcriptions`, or a Space's https://<subdomain>.hf.space. */
   readonly baseUrl?: string;
+  /** The language a Hugging Face Space is told to expect (`SPACE_LANGUAGES`). Only with provider `huggingface`. */
+  readonly language?: string;
   readonly checkedAt: string;
 }
 

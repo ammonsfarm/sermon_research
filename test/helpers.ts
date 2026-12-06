@@ -323,6 +323,47 @@ export async function readMuseUpload(body: Blob, contentType: string): Promise<M
 /** The fake transcription server's address, as an admin would enter it. */
 export const SERVER_URL = "https://whisper.example.org/v1";
 
+/** The admin's Hugging Face Space, and where its Gradio app answers. */
+export const SPACE_ID = "ammonsfarm/transcript-speakers";
+export const SPACE_HOST = "https://ammonsfarm-transcript-speakers.hf.space";
+
+/**
+ * The Space's `.json` for TRANSCRIPT_SEGMENTS: each sentence with its words
+ * and speaker, as the real Space writes it.
+ */
+export function spaceDocument(sourceFile: string) {
+  return {
+    source_file: sourceFile, duration_seconds: 11, asr_model: "openai/whisper-large-v3-turbo",
+    diarization_model: "pyannote/speaker-diarization-community-1", speakers: ["Speaker 1"],
+    sentences: TRANSCRIPT_SEGMENTS.map((segment) => ({
+      speaker: "Speaker 1", start: segment.start, end: segment.end, text: segment.text,
+      words: segment.text.split(" ").map((word, index) => ({ word, start: segment.start + index, end: segment.start + index + 0.5, speaker: "Speaker 1" })),
+    })),
+  };
+}
+
+/** A fake Gradio Space: the Hub's record of it, its API info, upload, a job that completes, and its .json output. */
+function spaceResponse(url: string, body: unknown): Response | null {
+  if (url === `https://huggingface.co/api/spaces/${SPACE_ID}`) {
+    return Response.json({ id: SPACE_ID, host: SPACE_HOST, subdomain: "ammonsfarm-transcript-speakers", private: true, sdk: "gradio", runtime: { stage: "RUNNING" } });
+  }
+  if (!url.startsWith(SPACE_HOST)) return null;
+  const path = url.slice(SPACE_HOST.length);
+  if (path === "/gradio_api/info") {
+    const parameter = (name: string) => ({ parameter_name: name });
+    return Response.json({ named_endpoints: { "/transcribe": { parameters: ["file_path", "mic_path", "language_label", "num_speakers", "speaker_names"].map(parameter) } } });
+  }
+  if (path === "/gradio_api/upload") return Response.json([`/tmp/gradio/in/${(body as ServerUpload).file.name}`]);
+  if (path === "/gradio_api/call/transcribe") return Response.json({ event_id: "event-1" });
+  if (path === "/gradio_api/call/transcribe/event-1") {
+    const file = (name: string) => ({ path: `/tmp/gradio/out/${name}`, url: `${SPACE_HOST}/gradio_api/file=/tmp/gradio/out/${name}`, size: 100, orig_name: name, mime_type: null, is_stream: false, meta: { _type: "gradio.FileData" } });
+    const outputs = ["Speaker 1:\n[00:00:00] Welcome. church.\n", ["sermon.txt", "sermon.srt", "sermon.json", "sermon_words.csv"].map(file), "Done."];
+    return new Response(`event: heartbeat\ndata: null\n\nevent: heartbeat\ndata: null\n\nevent: complete\ndata: ${JSON.stringify(outputs)}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+  }
+  if (path === "/gradio_api/file=/tmp/gradio/out/sermon.json") return Response.json(spaceDocument("sermon.mp3"));
+  return new Response("not found", { status: 404 });
+}
+
 /** A transcription server request as the server would read it: the form fields, and the file's name, type and bytes. */
 export interface ServerUpload {
   readonly fields: Record<string, string>;
@@ -384,7 +425,7 @@ export function fakeProviders(fail: Record<string, number> = {}): { calls: FakeC
     const headers = new Headers(init.headers);
     const body = typeof init.body === "string" ? JSON.parse(init.body)
       : init.body instanceof Blob && url === "https://api.meta.ai/v1/asr/transcribe" ? await readMuseUpload(init.body, headers.get("Content-Type") ?? "")
-        : init.body && url.startsWith(SERVER_URL) ? await readServerUpload(init.body, headers.get("Content-Type") ?? "") : null;
+        : init.body && (url.startsWith(SERVER_URL) || url === `${SPACE_HOST}/gradio_api/upload`) ? await readServerUpload(init.body, headers.get("Content-Type") ?? "") : null;
     calls.push({ url, method: init.method ?? "GET", authorization: headers.get("Authorization"), userAgent: headers.get("User-Agent"), body });
     const failure = Object.entries(fail).find(([prefix]) => url.startsWith(prefix));
     if (failure) return new Response("{\"error\":\"nope\"}", { status: failure[1] });
@@ -416,6 +457,8 @@ export function fakeProviders(fail: Record<string, number> = {}): { calls: FakeC
     if (url === "https://api.mistral.ai/v1/audio/transcriptions") return Response.json({ text: "full", segments: TRANSCRIPT_SEGMENTS });
     if (url === "https://api.meta.ai/v1/asr/transcribe") return Response.json(museReply(body as MuseUpload));
     if (url === `${SERVER_URL}/audio/transcriptions`) return Response.json(serverReply(body as ServerUpload));
+    const space = spaceResponse(url, body);
+    if (space) return space;
     if (url === "https://api.mistral.ai/v1/models") return Response.json({ data: [] });
     if (url === "https://api.openai.com/v1/models") return Response.json({ data: ["gpt-test", "gpt-5-mini", "o3", "text-embedding-3-small", "gpt-4o-transcribe"].map((id) => ({ id })) });
     if (url === "https://api.meta.ai/v1/models") return Response.json({ data: [{ id: "muse-test" }, { id: "muse-two" }] });
@@ -431,6 +474,7 @@ export const PROVIDERS = {
   transcription: { apiKey: "mistral-key-5678" },
   muse: { provider: "muse", apiKey: "muse-key-4321" },
   server: { provider: "server", baseUrl: SERVER_URL, model: "Systran/faster-whisper-large-v3", apiKey: "" },
+  huggingface: { provider: "huggingface", space: `https://huggingface.co/spaces/${SPACE_ID}`, language: "English", apiKey: "hf_space_token_1357" },
   email: { intent: "save", from: "Grace Church <sermons@grace.example>", apiKey: "re_key_9999" },
 };
 
