@@ -507,7 +507,7 @@ export async function completeSetup(app: TestApp, options: { email?: boolean; co
 }
 
 /** Runs workflow steps inline, like a Workflow run with no retries. */
-export const inlineStep: PipelineStep = { do: (_name, _config, callback) => callback() };
+export const inlineStep: PipelineStep = { do: (_name, _config, callback) => callback(), sleep: async () => undefined };
 
 /** Runs every document workflow started so far, as Workflows would in the background. */
 export async function runDocuments(app: TestApp): Promise<void> {

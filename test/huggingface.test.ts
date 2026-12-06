@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkSpace, sentencesToSegments, SpaceError, spaceId, spaceTranscribe, type TranscriptionSpace } from "../src/huggingface.ts";
+import { checkSpace, quotaWait, sentencesToSegments, SpaceError, spaceId, spaceTranscribe, type TranscriptionSpace } from "../src/huggingface.ts";
 import { getKey } from "../src/keys.ts";
 import { runEpisode } from "../src/pipeline.ts";
 import { getSetting, type TranscriptionSettings } from "../src/settings.ts";
@@ -20,6 +20,7 @@ function overriding(answers: Record<string, (url: string) => Response | undefine
   }) as typeof fetch;
 }
 
+const QUOTA_ERROR = "You have exceeded your free ZeroGPU quota (216s requested vs. 190s left). Try again in 19:31:11. Subscribe to Hugging Face PRO to get 40 min of ZeroGPU quota a day - https://huggingface.co/subscribe/pro?from=ZeroGPU";
 const stream = (text: string) => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
 
 test("a Space is named by owner/name or its page on huggingface.co", () => {
@@ -131,7 +132,7 @@ test("an episode goes to the Space whole, streamed from R2, and its sentences be
     assert.deepEqual([upload.file.name, upload.file.type], [`${episode!.id}.mp3`, "audio/mpeg"]);
     assert.deepEqual(upload.file.bytes, AUDIO_BYTES, "the R2 copy, as stored");
     assert.ok(upload.streamed, "streamed rather than held in memory");
-    assert.deepEqual(calls[2]!.body, { data: [{ path: `/tmp/gradio/in/${episode!.id}.mp3`, orig_name: `${episode!.id}.mp3`, meta: { _type: "gradio.FileData" } }, null, "English", 0, ""] });
+    assert.deepEqual(calls[2]!.body, { data: [{ path: `/tmp/gradio/in/${episode!.id}.mp3`, orig_name: `${episode!.id}.mp3`, meta: { _type: "gradio.FileData" } }, null, "English", 1, ""] }, "1 speaker, so the Space skips finding speakers");
     assert.equal(providers.calls.filter((call) => call.url.includes("mistral.ai/v1/audio")).length, 0, "Mistral isn't used");
 
     const draft = await app.env.DB.prepare("SELECT segments_json, model FROM transcripts_draft WHERE episode_id = ?").bind(episode!.id).first<{ segments_json: string; model: string }>();
@@ -178,6 +179,12 @@ test("the Space's errors say what happened, and ones about the recording aren't 
     assert.ok(quota instanceof SpaceError);
     assert.match(quota.message, /exceeded your GPU quota.*daily ZeroGPU quota may be used up; retry once it resets\./);
     assert.equal(quota.permanent, false);
+    assert.equal(quota.retryAfterMs, null, "no time given, so it's retried like any other error");
+
+    const timed = await spaceTranscribe(SPACE, audio(), { fetcher: failing(JSON.stringify({ error: QUOTA_ERROR })) }).catch((error: unknown) => error);
+    assert.ok(timed instanceof SpaceError);
+    assert.match(timed.message, /Try again in 19:31:11\..*" Your account's ZeroGPU quota is used up for now, so this episode waits until it's back and tries again\.$/);
+    assert.equal(timed.retryAfterMs, ((19 * 60 + 31) * 60 + 11) * 1000);
 
     await assert.rejects(spaceTranscribe(SPACE, audio(), { fetcher: failing("null") }), /hit an error without saying what/);
     const cut = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe/`]: () => stream("event: heartbeat\ndata: null\n\n") });
@@ -185,6 +192,83 @@ test("the Space's errors say what happened, and ones about the recording aren't 
     const full = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe`]: (url) => (url.endsWith("/transcribe") ? new Response("queue full", { status: 503 }) : undefined) });
     await assert.rejects(spaceTranscribe(SPACE, audio(), { fetcher: full }), /wouldn't start the transcription \(HTTP 503\): its queue is full/);
   } finally {
+    providers.restore();
+  }
+});
+
+test("ZeroGPU's quota error says how long to wait", () => {
+  assert.equal(quotaWait(QUOTA_ERROR), ((19 * 60 + 31) * 60 + 11) * 1000);
+  assert.equal(quotaWait("You have exceeded your GPU quota. Try again in 5:07."), (5 * 60 + 7) * 1000);
+  assert.equal(quotaWait("You have exceeded your GPU quota (60s requested vs. 12s left)."), null);
+  assert.equal(quotaWait("Something else broke. Try again in 0:01:00."), null);
+});
+
+test("an episode waits out a used-up ZeroGPU quota, checking in every hour, then transcribes", async () => {
+  const app = createApp();
+  const providers = fakeProviders();
+  const fetch = globalThis.fetch;
+  const now = Date.now;
+  try {
+    const cookie = await completeSetup(app, { count: 1 });
+    await app.request("/admin/transcription", { form: PROVIDERS.huggingface, cookie });
+    let tries = 0;
+    globalThis.fetch = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe/`]: () => (++tries === 1 ? stream(`event: error\ndata: ${JSON.stringify({ error: QUOTA_ERROR })}\n\n`) : undefined) });
+    const { results: [episode] } = await app.env.DB.prepare("SELECT id FROM episodes").all<{ id: string }>();
+    let skew = 0;
+    Date.now = () => now() + skew;
+    const sleeps: number[] = [];
+    const details: string[] = [];
+    const steps: string[] = [];
+    await runEpisode(app.env, {
+      do: async (name, _config, callback) => {
+        steps.push(name);
+        const value = await callback();
+        const row = await app.env.DB.prepare("SELECT detail FROM episodes WHERE id = ?").bind(episode!.id).first<{ detail: string | null }>();
+        if (row?.detail?.startsWith("Waiting")) details.push(row.detail);
+        return value;
+      },
+      sleep: async (_name, ms) => { sleeps.push(ms); skew += ms; },
+    }, episode!.id);
+
+    assert.equal(tries, 2, "tried once, waited, then tried again");
+    assert.ok(steps.includes("transcribe with Hugging Face") && steps.includes("transcribe with Hugging Face, try 2"));
+    const wait = ((19 * 60 + 31) * 60 + 11) * 1000 + 2 * 60_000;
+    assert.equal(sleeps.reduce((a, b) => a + b, 0), wait, "the time ZeroGPU gave, plus a little");
+    assert.ok(sleeps.every((ms) => ms <= 60 * 60_000), "never quiet for more than an hour");
+    assert.equal(sleeps.length, 20);
+    assert.equal(details[0], "Waiting for your Hugging Face ZeroGPU quota; trying again in about 20 hours");
+    assert.equal(details.at(-1), "Waiting for your Hugging Face ZeroGPU quota; trying again in about 34 minutes");
+    const row = await app.env.DB.prepare("SELECT status, error FROM episodes WHERE id = ?").bind(episode!.id).first<{ status: string; error: string | null }>();
+    assert.deepEqual({ ...row }, { status: "done", error: null });
+  } finally {
+    Date.now = now;
+    globalThis.fetch = fetch;
+    providers.restore();
+  }
+});
+
+test("an episode gives up after waiting out the quota three times", async () => {
+  const app = createApp();
+  const providers = fakeProviders();
+  const fetch = globalThis.fetch;
+  try {
+    const cookie = await completeSetup(app, { count: 1 });
+    await app.request("/admin/transcription", { form: PROVIDERS.huggingface, cookie });
+    globalThis.fetch = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe/`]: () => stream(`event: error\ndata: ${JSON.stringify({ error: "You have exceeded your free ZeroGPU quota (60s requested vs. 10s left). Try again in 0:00:00." })}\n\n`) });
+    const { results: [episode] } = await app.env.DB.prepare("SELECT id FROM episodes").all<{ id: string }>();
+    const now = Date.now;
+    let skew = 0;
+    Date.now = () => now() + skew;
+    try {
+      await runEpisode(app.env, { ...inlineStep, sleep: async (_name, ms) => { skew += ms; } }, episode!.id);
+    } finally {
+      Date.now = now;
+    }
+    const row = await app.env.DB.prepare("SELECT status, error FROM episodes WHERE id = ?").bind(episode!.id).first<{ status: string; error: string }>();
+    assert.equal(row?.status, "failed");
+    assert.match(row!.error, /ZeroGPU quota was still used up after 3 waits/);
+  } finally {
+    globalThis.fetch = fetch;
     providers.restore();
   }
 });
@@ -199,7 +283,7 @@ test("a Space that can't read the recording fails the episode without retrying",
     globalThis.fetch = overriding({ [`${SPACE_HOST}/gradio_api/call/transcribe/`]: () => stream(`event: error\ndata: ${JSON.stringify({ error: "That recording is empty or too short." })}\n\n`) });
     const { results: [episode] } = await app.env.DB.prepare("SELECT id FROM episodes").all<{ id: string }>();
     const thrown: unknown[] = [];
-    await runEpisode(app.env, { do: async (_name, _config, callback) => callback().catch((error: unknown) => { thrown.push(error); throw error; }) }, episode!.id);
+    await runEpisode(app.env, { ...inlineStep, do: async (_name, _config, callback) => callback().catch((error: unknown) => { thrown.push(error); throw error; }) }, episode!.id);
     assert.equal((thrown[0] as Error).name, "NonRetryableError");
     const row = await app.env.DB.prepare("SELECT status, error FROM episodes WHERE id = ?").bind(episode!.id).first<{ status: string; error: string }>();
     assert.deepEqual({ ...row }, { status: "failed", error: "The Hugging Face Space couldn't transcribe this: \"That recording is empty or too short.\"" });

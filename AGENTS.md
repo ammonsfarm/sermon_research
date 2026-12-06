@@ -460,17 +460,25 @@ first request after each deploy.
   step ("transcribe with Hugging Face", 60 minutes, 3 retries):
   `spaceTranscribe` waits up to 10 minutes for a sleeping Space to wake
   (the dashboard says so), streams the whole R2 copy to `/gradio_api/upload`,
-  starts `/gradio_api/call/transcribe` with 0 speakers and no names, waits up
+  starts `/gradio_api/call/transcribe` with 1 speaker and no names (1 tells
+  the Space to skip speaker labels, saving a second GPU call), waits up
   to 40 minutes on the job's event stream, and downloads the `.json` from the
   `complete` event's file list. Each sentence becomes a draft segment with
   its own start and end; speaker labels and word timings are dropped. The
   draft's `model` is the Space's `asr_model`. The Space takes up to 3 hours
   of audio in any common format, one job at a time with 16 queued (a full
   queue is a 503, retried). Errors about the recording itself (empty, too
-  long, no speech, unreadable) fail the episode without retrying; a used-up
-  ZeroGPU quota fails after the retries with a note to retry once the daily
-  quota resets, so for a big import lower "Episodes at once" to 1. The
-  import estimate counts it as free.
+  long, no speech, unreadable) fail the episode without retrying. ZeroGPU
+  turns a job away when the GPU time the Space asks for is more than is left
+  of the account's quota, and says when to try again ("Try again in
+  19:31:11"): the step then returns that wait instead of retrying, and the
+  run sleeps it out (plus 2 minutes) an hour at a time, each check-in a step
+  that updates `detail` ("Waiting for your Hugging Face ZeroGPU quota; trying
+  again in about 20 hours") so the 6-hour stale-run sweep leaves it alone.
+  After 3 waits it fails. A quota error without a time is retried like any
+  other. For a big import lower "Episodes at once" to 1. The import estimate
+  counts it as free. The Space asks ZeroGPU for 15 s plus 1.5 s per minute of
+  audio and logs `[gpu] … took N s (asked for M s)` in its logs, to tune by.
 - **Transcription says the file couldn't be fetched:** Mistral downloads the
   audio from `/audio/:id` on this site using a signed link, so the site must
   be reachable publicly. The link's origin is saved as `site_origin` whenever
