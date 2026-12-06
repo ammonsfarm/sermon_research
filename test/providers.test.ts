@@ -130,7 +130,7 @@ test("transcription is Mistral unless the admin picks Muse, which is checked wit
 
     const unknown = await app.request("/setup/transcription", { form: { provider: "whisper", apiKey: "k" }, cookie });
     assert.equal(unknown.status, 400);
-    assert.match(await unknown.text(), /Choose Mistral, Muse or your own server\./);
+    assert.match(await unknown.text(), /Choose Mistral, Muse, your own server or your Hugging Face Space\./);
     assert.equal(providers.calls.length, 0, "nothing is sent for an unknown service");
 
     const refused = fakeProviders({ "https://api.meta.ai/v1/asr/transcribe": 401 });

@@ -1,6 +1,7 @@
 import { type Context, redirect, requireAdmin, chrome } from "./context.ts";
 import { FeedError, fetchFeed, type Feed } from "./feed.ts";
 import { field, html, page, type Html } from "./html.ts";
+import { checkSpace, isSpaceLanguage, SPACE_LANGUAGES, spaceId } from "./huggingface.ts";
 import { getKey, keyInfo, putKey, type KeySlot } from "./keys.ts";
 import { BUILTIN_PROVIDERS, checkTarget, describeModel, fitEffort, getProvider, getDefaults, KIND_NOTES, listProviders, type LlmProvider, saveDefaults, saveModel } from "./llm.ts";
 import {
@@ -136,12 +137,15 @@ const TRANSCRIPTION_CHOICES: Record<TranscriptionProvider, { name: string; hint:
   mistral: { name: "Mistral", hint: `${MISTRAL_TRANSCRIPTION_MODEL}. Takes full-length recordings in any common format. Create a key at console.mistral.ai.` },
   muse: { name: "Muse", hint: `Meta's ${MUSE_TRANSCRIPTION_MODEL}. Muse only accepts WAV, so this site converts your feed's MP3s to WAV and sends them a few minutes at a time. Feeds in other formats need Mistral. Create a key at dev.meta.ai.` },
   server: { name: "Your own server", hint: "Any server with an OpenAI-compatible /audio/transcriptions API, such as whisper.cpp's server, faster-whisper (speaches), LocalAI or vLLM. MP3s are sent a few minutes at a time as WAV, so a Cloudflare Tunnel's 100-second limit isn't a problem; other formats go whole. The server must be reachable from the internet over https." },
+  huggingface: { name: "Your Hugging Face Space", hint: "A Gradio Space with a /transcribe API, like a Whisper and speaker-labels Space on ZeroGPU. Each sermon goes whole (up to 3 hours, any common format) and comes back with a timing for every sentence. It runs on your Hugging Face account's daily ZeroGPU quota, and a sleeping Space takes a few minutes to wake." },
 };
 
 function transcriptionForm(state: StepState, errors: Errors = {}, provider: string = "mistral", values: Values = {}): Html {
   const serverKey = state.keys["transcription:server"];
   const serviceKey = state.keys.transcription;
-  const hint = `Stored encrypted. Mistral and Muse each need their own key; your own server may need none.${serviceKey ? ` A key ending in ${serviceKey.last4} is saved for Mistral or Muse.` : ""}${serverKey ? ` A key ending in ${serverKey.last4} is saved for your server.` : ""}${serviceKey || serverKey ? " Leave this blank to keep the saved key." : ""}`;
+  const spaceKey = state.keys["transcription:huggingface"];
+  const hint = `Stored encrypted. Mistral and Muse each need their own key; your own server may need none; a Hugging Face Space needs an access token (hf_…, from huggingface.co/settings/tokens) that can read it.${serviceKey ? ` A key ending in ${serviceKey.last4} is saved for Mistral or Muse.` : ""}${serverKey ? ` A key ending in ${serverKey.last4} is saved for your server.` : ""}${spaceKey ? ` A token ending in ${spaceKey.last4} is saved for Hugging Face.` : ""}${serviceKey || serverKey || spaceKey ? " Leave this blank to keep the saved key." : ""}`;
+  const language = isSpaceLanguage(values.language) ? values.language : "English";
   return html`<h1>Transcription</h1>
 <p class="lead">Choose the service that turns sermon audio into text, then paste its API key.</p>
 ${errors.form ? html`<p class="alert">${errors.form}</p>` : ""}
@@ -154,6 +158,13 @@ ${errors.provider ? html`<p class="error">${errors.provider}</p>` : ""}
 ${field({ name: "baseUrl", label: "API address", type: "url", value: values.baseUrl ?? "", error: errors.baseUrl, hint: "The part before /audio/transcriptions, for example https://whisper.example.org/v1." })}
 ${field({ name: "model", label: "Model", value: values.model ?? "", error: errors.model, hint: "The model name your server expects, for example whisper-1 or Systran/faster-whisper-large-v3." })}
 ${serverKey ? html`<label class="check"><input type="checkbox" name="noKey" value="1"> Remove the saved server key: my server needs none</label>` : ""}
+</fieldset>
+<fieldset><legend>Hugging Face Space only</legend>
+${field({ name: "space", label: "Space", value: values.space ?? "", error: errors.space, hint: "Its name, owner/space-name, or its page on huggingface.co, for example ammonsfarm/transcript-speakers." })}
+<div class="field"><label for="f-language">Language of the sermons</label>
+<p class="hint">Auto-detect lets Whisper guess from the first 30 seconds, which music or silence can mislead.</p>
+<select id="f-language" name="language">${SPACE_LANGUAGES.map((each) => html`<option value="${each}"${each === language ? html` selected` : ""}>${each}</option>`)}</select>
+${errors.language ? html`<p class="error">${errors.language}</p>` : ""}</div>
 </fieldset>
 ${field({ name: "apiKey", label: "API key", type: "password", error: errors.apiKey, hint, autocomplete: "new-password" })}
 <button type="submit">Test and save</button>
@@ -192,8 +203,9 @@ export async function stepForm(context: Context, step: ProviderStep, wizard: boo
     case "embeddings": return render(state, embeddingsForm(state, {}, await canReuseLlmKey(db, context.env.APP_SECRET ?? "")));
     case "transcription": {
       const saved = await getSetting<TranscriptionSettings>(db, "transcription");
-      const server = saved?.provider === "server" ? { baseUrl: saved.baseUrl ?? "", model: saved.model } : {};
-      return render(state, transcriptionForm(state, {}, saved?.provider ?? "mistral", server));
+      const values = saved?.provider === "server" ? { baseUrl: saved.baseUrl ?? "", model: saved.model }
+        : saved?.provider === "huggingface" ? { space: saved.model, language: saved.language ?? "English" } : {};
+      return render(state, transcriptionForm(state, {}, saved?.provider ?? "mistral", values));
     }
     case "email": {
       const email = await getSetting<EmailSettings>(db, "email");
@@ -300,7 +312,28 @@ export async function stepSubmit(context: Context, step: ProviderStep, wizard: b
       }
       case "transcription": {
         const provider = text("provider", 20) || "mistral";
-        if (!isTranscriptionProvider(provider)) return render(state, transcriptionForm(state, { provider: "Choose Mistral, Muse or your own server." }), 400);
+        if (!isTranscriptionProvider(provider)) return render(state, transcriptionForm(state, { provider: "Choose Mistral, Muse, your own server or your Hugging Face Space." }), 400);
+        if (provider === "huggingface") {
+          const values = { space: text("space", 300), language: text("language", 40) };
+          const id = spaceId(values.space);
+          const errors: Errors = {};
+          if (!id) errors.space = "Enter the Space as owner/space-name, or paste its huggingface.co page.";
+          if (!isSpaceLanguage(values.language)) errors.language = "Choose a language from the list.";
+          // Only Hugging Face's own slot: the other services' keys must never go to it.
+          const token = text("apiKey", 500) || await getKey(db, secret, "transcription:huggingface");
+          if (!token) errors.apiKey = "Enter a Hugging Face access token that can read the Space.";
+          if (!id || !token || !isSpaceLanguage(values.language) || Object.keys(errors).length > 0) return render(state, transcriptionForm(state, errors, provider, values), 400);
+          let host: string;
+          try {
+            host = await checkSpace(id, token);
+          } catch (error) {
+            if (error instanceof ProviderError) return render(state, transcriptionForm(state, { form: error.message }, provider, values), 400);
+            throw error;
+          }
+          await putKey(db, secret, "transcription:huggingface", token);
+          await putSetting(db, "transcription", { provider, model: id, baseUrl: host, language: values.language, checkedAt: new Date().toISOString() } satisfies TranscriptionSettings);
+          return done();
+        }
         if (provider === "server") {
           const values = { baseUrl: text("baseUrl"), model: text("model", 200) };
           const errors: Errors = {};
